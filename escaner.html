@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b306f">
+<title>Nakatomi · Escáner</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#0a1630;color:#fff;font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif}
+body{display:flex;flex-direction:column;min-height:100dvh}
+header{padding:14px 16px;background:linear-gradient(115deg,#0865ca,#073477);font-weight:800;letter-spacing:.04em}
+header small{display:block;font-weight:500;letter-spacing:0;opacity:.85}
+main{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:12px}
+#cam{position:relative;width:100%;max-width:560px;aspect-ratio:4/3;background:#000;border-radius:16px;overflow:hidden}
+#cam video{width:100%;height:100%;object-fit:cover}
+#cam .mira{position:absolute;left:8%;right:8%;top:32%;bottom:32%;border:3px solid #2498ff;border-radius:12px;box-shadow:0 0 0 999px rgba(0,0,0,.35)}
+#cam .mira::after{content:"";position:absolute;left:0;right:0;top:50%;height:2px;background:#ff4d4d;animation:p 1.6s ease-in-out infinite}
+@keyframes p{0%,100%{transform:translateY(-22px)}50%{transform:translateY(22px)}}
+#msg{text-align:center;min-height:2.6em;max-width:560px}
+.ctl{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;align-items:center}
+button{min-height:48px;padding:10px 18px;border-radius:12px;border:1.5px solid #c6d5e9;background:#fff;color:#0b306f;font:700 15px system-ui;cursor:pointer}
+button.on{background:#2498ff;color:#fff;border-color:#2498ff}
+button.sec{background:transparent;color:#fff;border-color:rgba(255,255,255,.5)}
+label{display:flex;align-items:center;gap:6px;font-weight:700}
+input[type=range]{width:140px}
+.hide{display:none!important}
+#cod{font:800 26px/1.2 ui-monospace,Menlo,Consolas,monospace;word-break:break-all;text-align:center;background:#fff;color:#0b306f;border-radius:12px;padding:14px 16px}
+.ok{color:#7ee2a8;font-weight:800}
+</style></head>
+<body>
+<header>NAKATOMI · Escáner<small>Apuntá al código de barras o QR: se lee solo</small></header>
+<main>
+  <div id="cam"><div class="mira"></div></div>
+  <div id="msg" role="status">Abriendo cámara…</div>
+  <div id="hecho" class="hide"><div id="cod"></div></div>
+  <div class="ctl">
+    <button id="bLin" class="hide" type="button">🔦 Linterna</button>
+    <button id="bCam" class="hide" type="button">🔄 Cámara</button>
+    <label id="zBox" class="hide">🔍 <input id="zoom" type="range" aria-label="Zoom"></label>
+  </div>
+  <div class="ctl">
+    <button id="bCopiar" class="hide" type="button">Copiar código</button>
+    <button id="bReint" class="hide" type="button">Activar cámara</button>
+    <button id="bCerrar" class="sec" type="button">Cancelar</button>
+  </div>
+</main>
+<script>
+(function () {
+  'use strict';
+  var $ = function (i) { return document.getElementById(i); };
+  var FORMATOS = ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'qr_code', 'data_matrix', 'itf'];
+  var stream = null, track = null, raf = 0, h5 = null, torch = false, camaras = [], camIdx = 0, listo = false, ultimo = { t: '', ms: 0 }, audio = null, sesion = 0;
+  function msg(t, ok) { $('msg').innerHTML = ok ? '<span class="ok">' + t + '</span>' : t; }
+  function mostrar(id, si) { $(id).classList.toggle('hide', !si); }
+
+  /* Pitido y vibración al leer */
+  function pitido() {
+    try { if (navigator.vibrate) navigator.vibrate(70); } catch (e) {}
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext; if (!AC) return; audio = audio || new AC();
+      var o = audio.createOscillator(), g = audio.createGain(); o.type = 'square'; o.frequency.value = 1760; g.gain.value = .12;
+      o.connect(g); g.connect(audio.destination); o.start(); o.stop(audio.currentTime + .11);
+    } catch (e) {}
+  }
+  /* EAN-13 / EAN-8 / UPC-A: si el dígito verificador no cierra fue una mala lectura y se sigue escaneando */
+  function digitoOk(t, f) {
+    f = String(f || '').toLowerCase();
+    if (!/ean_13|ean_8|upc_a|ean13|ean8|upca/.test(f) || !/^\d+$/.test(t)) return true;
+    var d = t.split('').map(Number), c = d.pop(), s = 0, i = d.length - 1, w = 3;
+    for (; i >= 0; i--, w = 4 - w) s += d[i] * w;
+    return (10 - s % 10) % 10 === c;
+  }
+  function parar() {
+    sesion++; if (raf) cancelAnimationFrame(raf); raf = 0;
+    if (stream) { stream.getTracks().forEach(function (t) { t.stop(); }); stream = null; }
+    if (h5) { try { h5.stop().then(function () { h5.clear(); }); } catch (e) {} h5 = null; }
+    track = null; torch = false; $('bLin').classList.remove('on');
+  }
+  /* Devuelve el código a la app que abrió esta ventana. No es un dato secreto: la app valida de dónde viene el mensaje. */
+  function entregar(codigo) {
+    var op = window.opener;
+    if (op && !op.closed) {
+      try { op.postMessage({ tipo: 'nakatomi-scan', codigo: codigo }, '*'); } catch (e) {}
+      msg('✓ Leído · volviendo a la app…', true);
+      setTimeout(function () { try { window.close(); } catch (e) {} }, 250);
+      setTimeout(function () { mostrarCodigo(codigo, 'Ya podés volver a la app: el código se envió. Si no se completó solo, copialo.'); }, 1200);
+    } else mostrarCodigo(codigo, 'Copiá el código y pegalo en la app.');
+  }
+  function mostrarCodigo(codigo, texto) {
+    $('cam').classList.add('hide'); mostrar('hecho', true); $('cod').textContent = codigo; msg(texto, false);
+    mostrar('bCopiar', true); ['bLin', 'bCam', 'zBox'].forEach(function (i) { mostrar(i, false); });
+    $('bCopiar').onclick = function () { try { navigator.clipboard.writeText(codigo); $('bCopiar').textContent = 'Copiado ✓'; } catch (e) {} };
+  }
+  function leido(txt, formato) {
+    txt = String(txt || '').trim();                       // siempre texto: los ceros del principio se conservan
+    if (listo || !txt || !digitoOk(txt, formato)) return false;
+    var ahora = Date.now(); if (txt === ultimo.t && ahora - ultimo.ms < 2500) return false;
+    ultimo = { t: txt, ms: ahora }; listo = true; pitido(); parar(); entregar(txt); return true;
+  }
+  function controles(t) {
+    track = t; if (!t) return;
+    var caps = {}; try { caps = t.getCapabilities ? t.getCapabilities() : {}; } catch (e) {}
+    try { if (caps.focusMode && caps.focusMode.indexOf('continuous') >= 0) t.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e) {}
+    mostrar('bLin', !!caps.torch);
+    if (caps.zoom && caps.zoom.max > caps.zoom.min) { var z = $('zoom'); z.min = caps.zoom.min; z.max = caps.zoom.max; z.step = caps.zoom.step || .1; z.value = caps.zoom.min; mostrar('zBox', true); }
+    if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) navigator.mediaDevices.enumerateDevices().then(function (ds) {
+      camaras = ds.filter(function (d) { return d.kind === 'videoinput'; }); mostrar('bCam', camaras.length > 1);
+    }).catch(function () {});
+  }
+  $('bLin').onclick = function () {
+    if (!track) return; torch = !torch;
+    track.applyConstraints({ advanced: [{ torch: torch }] }).then(function () { $('bLin').classList.toggle('on', torch); }).catch(function () { torch = false; });
+  };
+  $('zoom').oninput = function () { if (track) track.applyConstraints({ advanced: [{ zoom: Number(this.value) }] }).catch(function () {}); };
+  $('bCam').onclick = function () { if (camaras.length < 2) return; camIdx = (camIdx + 1) % camaras.length; parar(); iniciar(camaras[camIdx].deviceId); };
+  $('bCerrar').onclick = function () {
+    parar();
+    try { if (window.opener && !window.opener.closed) window.opener.postMessage({ tipo: 'nakatomi-scan-cancel' }, '*'); } catch (e) {}
+    try { window.close(); } catch (e) {}
+    msg('Podés cerrar esta pestaña y volver a la app.', false);
+  };
+  $('bReint').onclick = function () { mostrar('bReint', false); iniciar(); };
+
+  function restricciones(id) {
+    return { video: id ? { deviceId: { exact: id }, width: { ideal: 1280 }, height: { ideal: 720 } }
+      : { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false };
+  }
+  function falloCamara(e) {
+    var n = e && e.name;
+    msg(n === 'NotAllowedError' || n === 'SecurityError'
+      ? 'La cámara está bloqueada. Permitila en el navegador (candado de la barra) y tocá «Activar cámara».'
+      : 'No pude abrir la cámara: ' + ((e && e.message) || e), false);
+    mostrar('bReint', true);
+  }
+  function nativo(id, mi) {
+    var pre = BarcodeDetector.getSupportedFormats ? BarcodeDetector.getSupportedFormats() : Promise.resolve(FORMATOS);
+    pre.catch(function () { return FORMATOS; }).then(function (sop) {
+      var fs = FORMATOS.filter(function (f) { return !sop || sop.indexOf(f) >= 0; });
+      var det = new BarcodeDetector(fs.length ? { formats: fs } : undefined);
+      var v = document.createElement('video'); v.setAttribute('playsinline', ''); v.muted = true; $('cam').insertBefore(v, $('cam').firstChild);
+      return navigator.mediaDevices.getUserMedia(restricciones(id)).then(function (s) {
+        if (mi !== sesion) { s.getTracks().forEach(function (t) { t.stop(); }); return; }
+        stream = s; v.srcObject = s; controles(s.getVideoTracks()[0]); return v.play();
+      }).then(function () {
+        if (mi !== sesion) return; msg('Apuntá al código…', false);
+        var ult = 0;
+        (function loop(t) {
+          if (mi !== sesion) return;
+          if (t - ult < 55) { raf = requestAnimationFrame(loop); return; }
+          ult = t;
+          det.detect(v).then(function (c) {
+            if (mi !== sesion) return;
+            for (var i = 0; i < c.length; i++) if (leido(c[i].rawValue, c[i].format)) return;
+            raf = requestAnimationFrame(loop);
+          }).catch(function () { raf = requestAnimationFrame(loop); });
+        })(0);
+      });
+    }).catch(falloCamara);
+  }
+  function libreria(id, mi) {
+    function go() {
+      if (mi !== sesion) return;
+      var F = window.Html5QrcodeSupportedFormats || {};
+      var fm = ['EAN_13', 'EAN_8', 'UPC_A', 'UPC_E', 'CODE_128', 'CODE_39', 'QR_CODE', 'DATA_MATRIX', 'ITF'].map(function (n) { return F[n]; }).filter(function (x) { return x !== undefined; });
+      var el = document.createElement('div'); el.id = 'qr-reader'; el.style.width = '100%'; $('cam').insertBefore(el, $('cam').firstChild);
+      h5 = new Html5Qrcode('qr-reader', { formatsToSupport: fm, verbose: false, experimentalFeatures: { useBarCodeDetectorIfSupported: true } });
+      h5.start(id ? { deviceId: { exact: id } } : { facingMode: 'environment' },
+        { fps: 15, qrbox: function (w, h) { return { width: Math.floor(w * .9), height: Math.floor(Math.min(h, w) * .55) }; },
+          videoConstraints: Object.assign({ width: { ideal: 1280 }, height: { ideal: 720 } }, id ? { deviceId: { exact: id } } : { facingMode: { ideal: 'environment' } }) },
+        function (t, r) { leido(t, r && r.result && r.result.format && r.result.format.formatName); }, function () {})
+        .then(function () { var vid = document.querySelector('#qr-reader video'); if (vid && vid.srcObject) controles(vid.srcObject.getVideoTracks()[0]); msg('Apuntá al código…', false); })
+        .catch(falloCamara);
+    }
+    if (window.Html5Qrcode) return go();
+    var s = document.createElement('script');
+    s.src = 'https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js';
+    s.onload = go; s.onerror = function () { msg('No pude cargar el lector (¿hay internet?).', false); };
+    document.head.appendChild(s);
+  }
+  function iniciar(id) {
+    var mi = ++sesion; listo = false; document.querySelectorAll('#cam video,#cam #qr-reader').forEach(function (n) { n.remove(); });
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return msg('Este navegador no permite usar la cámara (hace falta HTTPS).', false);
+    if ('BarcodeDetector' in window) nativo(id, mi); else libreria(id, mi);
+  }
+  iniciar();
+})();
+</script>
+</body></html>
